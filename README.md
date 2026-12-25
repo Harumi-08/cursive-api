@@ -1,70 +1,98 @@
-# 草書單字辨識 API
+# 草書單字辨識 API · Cursive Character Recognition
 
-上傳一張已裁切的單字圖片，取得 985 類中的前五名。使用本機可信的 best.pt，沿用 predict_summary.py 的 Ultralytics 分類流程，省略掃描資料夾與產生報表的步驟。
+用一個 `POST /predict` 請求，把一張裁切好的草書單字圖轉成 **985 類中的前五名候選**。呼叫端只需要能傳送圖片、讀取 JSON。
 
-## 從 GitHub 下載後啟動
+我的碩士研究涵蓋草書資料集建置、模型訓練與跨資料集評估。研究時，我用批次程式掃描整個資料夾並輸出報表。這個專案保留原本的分類流程，改成每次處理一張圖，並用測試確認從 HTTP 上傳與直接讀檔得到相同結果。
 
-這份程式碼不含研究權重、資料集或本機設定。若沒有權重，可啟動服務並執行錯誤處理測試。實際辨識需要相容且可信的 985 類 Ultralytics 分類權重。
+**Python 3.10 · FastAPI · OpenCV · PyTorch · Ultralytics · CPU**
 
-在 Windows PowerShell 使用 Python 3.10 建立獨立環境。將範例路徑改成自己的檔案位置。
+## 一次真實推論
+
+測試圖 `cw0000_affine+1.jpg` 的標籤是 `cw0000`。以下是本機 CPU 實測的 HTTP 200 回應，分數已四捨五入。
+
+```json
+{
+  "top1": {"index": 0, "label": "cw0000", "confidence": 0.99997687},
+  "top5": [
+    {"index": 0,   "label": "cw0000", "confidence": 0.99997687},
+    {"index": 41,  "label": "cw0049", "confidence": 0.00000464},
+    {"index": 553, "label": "cw0567", "confidence": 0.00000419},
+    {"index": 229, "label": "cw0241", "confidence": 0.00000148},
+    {"index": 977, "label": "cw1001", "confidence": 0.00000131}
+  ]
+}
+```
+
+第二名的索引是 `41`，類別代碼卻是 `cw0049`。因此 API 從權重內的名稱表查詢 `label`，不能直接替索引補零。尚未核對漢字映射，介面保留原始代碼。單張圖的信心分數也無法代表整體準確率。
+
+## 請求如何處理
+
+| 階段 | 工程決策 |
+| --- | --- |
+| [服務啟動](main.py) | 每個服務程序載入一次權重，檢查分類任務與類別數，避免每次上傳都重新初始化。 |
+| [接收圖片](main.py) | 從 multipart 欄位 `file` 讀取最多 8 MiB 加一個位元組，依實際內容解碼為 BGR 影像。 |
+| [模型推論](inference.py) | 沿用研究程式的 224 × 224 分類前處理。以鎖控制共用模型的存取，同一程序一次推論一張。 |
+| [回傳與驗證](test_api.py) | 依分數排序，將索引、類別代碼與分數轉為 JSON。測試逐一比對直接推論的前五名與分數。 |
+
+## 在 Windows PowerShell 試跑
+
+儲存庫只提供程式碼，未附研究權重、資料集或範例原圖。**沒有權重也能驗證錯誤處理**。在專案根目錄執行以下指令。
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-full.txt
-$env:CURSIVE_MODEL = "模型資料夾\best.pt"
-.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
+$python = ".\.venv\Scripts\python.exe"
+& $python -m pip install -r requirements-full.txt
+& $python -m unittest -v
 ```
 
-在第二個 PowerShell 執行以下指令。若未設定 CURSIVE_IMAGE，會略過真實推論測試。測試圖的父資料夾名稱須為預期的第一名代碼。
+未指定 `CURSIVE_IMAGE` 時，真實推論測試會標示為 skipped。若已有相容的 PyTorch、OpenCV、NumPy 與 Ultralytics 環境，可只安裝 [API 與測試依賴](requirements.txt)。
+
+### 使用自己的權重和圖片
+
+將下方路徑換成可信任的 985 類 Ultralytics 分類權重與已知標籤的單字圖。測試會將圖片的父資料夾名稱視為預期類別。
 
 ```powershell
-$env:CURSIVE_IMAGE = "測試資料夾\cw0000\sample.jpg"
-$env:CURSIVE_MODEL = "模型資料夾\best.pt"
-.\.venv\Scripts\python.exe -m unittest -v
-curl.exe -F "file=@$env:CURSIVE_IMAGE" http://127.0.0.1:8000/predict
-```
-
-## 原開發環境啟動方式（已備有 local.ps1）
-
-在 cursive-api 資料夾開啟 PowerShell。已安裝專案依賴，直接執行以下兩行。第一行最前面的點和空格都要保留。
-
-```powershell
-. .\local.ps1
+$env:CURSIVE_MODEL = ".\models\best.pt"
+$env:CURSIVE_IMAGE = ".\samples\cw0000\sample.jpg"
+& $python -m unittest -v
 & $python -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-local.ps1 設定目前終端機的 Python、依賴、權重和範例圖片路徑。服務啟動時載入一次權重，按 Ctrl+C 停止。若路徑改變，更新 local.ps1 後重新執行兩行。只載入自己信任的 .pt。因 Ultralytics 會移除路徑內的單引號，遇到這類路徑時會暫存權重副本，載入完即清除。
+開啟 [Swagger UI](http://127.0.0.1:8000/docs)，展開 **POST /predict → Try it out**，選取圖片後按 **Execute**。也可在專案根目錄另開 PowerShell 送出請求。
 
-本機使用 yolov11_cuda 的 Python 3.10.19、PyTorch、OpenCV、NumPy 和 Ultralytics。requirements.txt 僅列額外 API 與測試依賴。若 .deps 不存在，先載入 local.ps1，再執行 `& $python -m pip install --target .deps -r requirements.txt`。local.ps1 和研究材料不納入 Git。其他電腦需自行設定 Python、PYTHONPATH、CURSIVE_MODEL 和 CURSIVE_IMAGE，測試圖需放在以真實類別代碼命名的資料夾內。
+```powershell
+curl.exe -F "file=@.\samples\cw0000\sample.jpg" http://127.0.0.1:8000/predict
+```
 
-## 上傳一張圖
-
-開啟 http://127.0.0.1:8000/docs，展開 POST /predict，按 Try it out，選取單字 JPG 或 PNG，按 Execute。也可在同一資料夾開第二個 PowerShell，直接送出本機測試圖。
+<details>
+<summary>原開發環境已備有 local.ps1 時</summary>
 
 ```powershell
 . .\local.ps1
-curl.exe -F "file=@$env:CURSIVE_IMAGE" http://127.0.0.1:8000/predict
+& $python -m unittest -v
+& $python -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-HTTP 200 回傳 JSON。top1 是第一名，top5 是包含第一名的五筆候選，依信心分數遞減。實測 top1 如下。
+此檔只在本機設定解譯器、套件與研究檔案路徑。若權重路徑含單引號，載入時會暫存副本，避開 Ultralytics 移除單引號的行為，載入後自動清除。
 
-```json
-{"index": 0, "label": "cw0000", "confidence": 0.9999768733978271}
-```
+</details>
 
-index 是模型內部索引，label 是權重內建代碼，例如索引 41 對應 cw0049。尚無已確認的漢字對照表，不能直接由數字推算漢字。confidence 是這次預測的分數，無法代表整體準確率。
+## 失敗案例與測試範圍
 
-## 流程與限制
+將文字檔改名成 JPG 仍會收到 HTTP 400 和 `{"detail":"無法解碼圖片"}`。OpenCV 解碼失敗時，請求會在模型推論前結束。
 
-FastAPI 接收 multipart/form-data 的 file 欄位 → OpenCV 將位元組解碼為 BGR 影像 → Ultralytics 依分類流程縮放、裁切至 224×224 並轉成張量 → CPU 推論 → 取出前五名並轉為 JSON。程式不保存上傳圖片或預測報表。
+| 已測情境 | HTTP | 處理方式 |
+| --- | --- | --- |
+| 有效單字圖與相容權重 | 200 | 讀取 top1 或完整 top5 |
+| 空檔或無法解碼 | 400 | 改用有效圖片 |
+| 檔案超過 8 MiB | 413 | 縮小圖片 |
+| 缺少 file 欄位 | 422 | 檢查表單名稱 |
+| 啟動時找不到權重，收到有效圖片 | 503 | 修正 CURSIVE_MODEL 後重啟服務 |
 
-只支援單字分類，沒有整頁切字、定位框或未知字拒答。即使輸入一般照片也可能得到高分。僅供本機使用，8 MiB 限制在解析上傳後檢查，未做公開服務的資源防護。
+本機以 Uvicorn 驗證過 `GET /docs` 與 `POST /predict`。一張真實圖片的前五名順序與同權重直接讀檔一致，分數通過小數點後五位比對。舊研究報表的部分候選排序不同，尚未確認當時的權重版本。
 
-## 已驗證
+## 適用範圍
 
-載入 local.ps1 後執行 `& $python -m unittest -v` 可重跑兩組測試。
-
-- 真實測試圖 cw0000_affine+1.jpg 在 CPU 得到 cw0000。API 與相同權重直接讀檔推論的前五名順序一致，分數比較至小數點後五位通過。另以 Uvicorn 實測 GET /docs、POST /predict 均回傳 200。
-- 偽裝成 JPG 的文字與空檔回傳 400，超過 8 MiB 回傳 413，缺少 file 回傳 422。以不存在的權重路徑啟動後，上傳有效圖片回傳 503，修正路徑後須重啟。損毀或不相容的權重可能直接造成啟動失敗。
-- 僅驗證一張圖片與介面行為，未重跑研究評估、GPU、ONNX 或 TorchScript。舊報表同圖的候選順序有差異，尚未確認當時是否使用相同權重。
-
+- 輸入須為單字。模型不負責整頁切字、定位或拒絕未知字，非草書圖片也可能得到高分。
+- 目前只驗證本機 CPU 路徑。未重新評估整份資料集，也未測試 GPU、ONNX 或 TorchScript。
+- 8 MiB 限制在表單解析後才生效。服務僅供本機示範，未做公開部署的流量與解碼資源限制。
